@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""
+Download ORIGINAL (channel-uploaded) English subtitles from YouTube news channels.
+Auto-generated captions are never downloaded.
+
+Setup:
+    pip install -U yt-dlp
+
+Step 1 - survey channels (no download), see which have original subtitles:
+    python download_subs.py --channels channels.txt --survey --per-channel 30
+
+Step 2 - download:
+    python download_subs.py --channels channels.txt --out data/raw --per-channel 400 --target-hours 400
+
+Step 3 - separate evaluation set (different days than training):
+    python download_subs.py --channels channels.txt --out data/eval --after 20261201 --target-hours 15
+    python download_subs.py --channels channels.txt --out data/raw  --before 20261130 --target-hours 400
+
+Output:
+    <out>/subs/<channel_id>/<YYYYMMDD>_<video_id>.<lang>.vtt
+    <out>/manifest.csv   (one row per downloaded video; re-running resumes and skips these)
+"""
+import argparse
+import csv
+import sys
+import time
+from pathlib import Path
+
+import yt_dlp
+
+MANIFEST_FIELDS = ["video_id", "channel", "channel_id", "upload_date",
+                   "duration_s", "lang", "title", "sub_file"]
+
+
+def read_channels(path):
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    return [l.strip() for l in lines if l.strip() and not l.strip().startswith("#")]
+
+
+def channel_videos_url(url):
+    url = url.rstrip("/")
+    if "list=" in url or url.endswith("/videos"):
+        return url
+    return url + "/videos"
+
+
+def list_video_ids(url, limit, cookies):
+    """Fast listing of the newest `limit` video ids of a channel or playlist."""
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
+            "playlistend": limit, "ignoreerrors": True}
+    if cookies:
+        opts["cookiefile"] = cookies
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(channel_videos_url(url), download=False)
+    entries = (info.get("entries") or []) if info else []
+    return [e["id"] for e in entries if e and e.get("id")]
+
+
+def original_en_lang(info, langs):
+    """Return the first ORIGINAL subtitle language matching `langs` (e.g. en, en-US, en-IN), else None.
+    info['subtitles'] holds uploaded subtitles only; auto captions are in info['automatic_captions']."""
+    subs = info.get("subtitles") or {}
+    for want in langs:
+        for key in subs:
+            if key == "live_chat":
+                continue
+            if key == want or key.startswith(want + "-"):
+                return key
+    return None
+
+
+def probe(video_id, cookies):
+    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "ignoreerrors": True}
+    if cookies:
+        opts["cookiefile"] = cookies
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+
+
+def download_subs(info, lang, out_dir, cookies):
+    opts = {
+        "quiet": True, "no_warnings": True,
+        "skip_download": True,          # subtitles only, no video
+        "writesubtitles": True,         # original subtitles
+        "writeautomaticsub": False,     # never auto-generated
+        "subtitleslangs": [lang],
+        "subtitlesformat": "vtt/srt/best",
+        "outtmpl": str(out_dir / "subs" / "%(channel_id)s" / "%(upload_date)s_%(id)s.%(ext)s"),
+        "ignoreerrors": True,
+    }
+    if cookies:
+        opts["cookiefile"] = cookies
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.process_ie_result(info, download=True)
+    folder = out_dir / "subs" / str(info.get("channel_id"))
+    found = sorted(folder.glob(f"{info.get('upload_date')}_{info['id']}.{lang}.*"))
+    return found[0] if found else None
+
+
+def load_manifest(path):
+    if not path.exists():
+        return set(), 0.0
+    done, secs = set(), 0.0
+    with path.open(encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            done.add(row["video_id"])
+            secs += float(row.get("duration_s") or 0)
+    return done, secs
+
+
+def keep_video(info, args):
+    """Filters: length, live status, date range."""
+    if not info:
+        return False, "unavailable"
+    dur = info.get("duration") or 0
+    if dur < args.min_seconds:
+        return False, "too short"
+    if dur > args.max_seconds:
+        return False, "too long"
+    if info.get("is_live"):
+        return False, "live now"
+    date = info.get("upload_date") or ""
+    if args.after and date < args.after:
+        return False, "before date range"
+    if args.before and date > args.before:
+        return False, "after date range"
+    return True, ""
+
+
+def survey(args, channels):
+    print(f"{'channel':60s} {'checked':>7s} {'original EN':>11s} {'auto only':>9s}")
+    for ch in channels:
+        ids = list_video_ids(ch, args.per_channel, args.cookies)
+        orig = auto = 0
+        for vid in ids:
+            info = probe(vid, args.cookies)
+            if not info:
+                continue
+            if original_en_lang(info, args.langs):
+                orig += 1
+            elif info.get("automatic_captions"):
+                auto += 1
+            time.sleep(args.sleep)
+        print(f"{ch[:60]:60s} {len(ids):7d} {orig:11d} {auto:9d}")
+
+
+def run(args, channels):
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest = out_dir / "manifest.csv"
+    done, total_s = load_manifest(manifest)
+    target_s = args.target_hours * 3600
+    new_file = not manifest.exists()
+
+    with manifest.open("a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=MANIFEST_FIELDS)
+        if new_file:
+            writer.writeheader()
+
+        for ch in channels:
+            if total_s >= target_s:
+                break
+            print(f"\n== {ch}")
+            ids = list_video_ids(ch, args.per_channel, args.cookies)
+            got = 0
+            for vid in ids:
+                if total_s >= target_s:
+                    break
+                if vid in done:
+                    continue
+                info = probe(vid, args.cookies)
+                ok, why = keep_video(info, args)
+                if not ok:
+                    print(f"  skip {vid}: {why}")
+                    continue
+                lang = original_en_lang(info, args.langs)
+                if not lang:
+                    print(f"  skip {vid}: no original English subtitles")
+                    continue
+                sub_file = download_subs(info, lang, out_dir, args.cookies)
+                if not sub_file:
+                    print(f"  fail {vid}: subtitle file not written")
+                    continue
+                writer.writerow({
+                    "video_id": vid,
+                    "channel": info.get("channel") or "",
+                    "channel_id": info.get("channel_id") or "",
+                    "upload_date": info.get("upload_date") or "",
+                    "duration_s": info.get("duration") or 0,
+                    "lang": lang,
+                    "title": (info.get("title") or "").replace("\n", " "),
+                    "sub_file": str(sub_file),
+                })
+                f.flush()
+                done.add(vid)
+                got += 1
+                total_s += info.get("duration") or 0
+                print(f"  ok   {vid} [{lang}] {info.get('upload_date')} "
+                      f"total {total_s / 3600:.1f} h")
+                time.sleep(args.sleep)
+            print(f"  {got} videos from this channel")
+
+    print(f"\nDone: {len(done)} videos, {total_s / 3600:.1f} hours -> {manifest}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--channels", required=True, help="text file, one channel or playlist URL per line")
+    p.add_argument("--out", default="data/raw")
+    p.add_argument("--survey", action="store_true", help="only count videos with original subtitles")
+    p.add_argument("--per-channel", type=int, default=200, help="newest N videos to check per channel")
+    p.add_argument("--target-hours", type=float, default=400)
+    p.add_argument("--langs", nargs="+", default=["en"], help="language prefixes, e.g. en matches en-US, en-IN")
+    p.add_argument("--min-seconds", type=int, default=120, help="skip Shorts and clips under this")
+    p.add_argument("--max-seconds", type=int, default=3 * 3600)
+    p.add_argument("--after", help="keep uploads on/after YYYYMMDD")
+    p.add_argument("--before", help="keep uploads on/before YYYYMMDD")
+    p.add_argument("--sleep", type=float, default=1.5, help="seconds between videos (avoid throttling)")
+    p.add_argument("--cookies", help="cookies.txt if YouTube asks to sign in")
+    args = p.parse_args()
+
+    channels = read_channels(args.channels)
+    if not channels:
+        sys.exit("No channels in " + args.channels)
+    if args.survey:
+        survey(args, channels)
+    else:
+        run(args, channels)
+
+
+if __name__ == "__main__":
+    main()

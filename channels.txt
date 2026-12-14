@@ -1,0 +1,10 @@
+# One YouTube channel or playlist URL per line. Lines starting with # are ignored.
+# Candidates to SURVEY first (run with --survey); keep only those that show original English subtitles.
+https://www.youtube.com/@PBSNewsHour
+https://www.youtube.com/@DWNews
+https://www.youtube.com/@BBCNews
+https://www.youtube.com/@WION
+https://www.youtube.com/@ABCNews
+https://www.youtube.com/@CBSNews
+https://www.youtube.com/@NBCNews
+https://www.youtube.com/@SkyNews
