@@ -5,6 +5,7 @@ Auto-generated captions are never downloaded.
 
 Setup:
     pip install -U yt-dlp
+    ffmpeg on PATH for .srt output (Windows: winget install Gyan.FFmpeg), or use --sub-format json3
 
 Step 1 - survey channels (no download), see which have original subtitles:
     python download_subs.py --channels channels.txt --survey --per-channel 30
@@ -22,6 +23,7 @@ Output:
 """
 import argparse
 import csv
+import re
 import sys
 import time
 from pathlib import Path
@@ -77,24 +79,55 @@ def probe(video_id, cookies):
         return ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
 
 
-def download_subs(info, lang, out_dir, cookies):
+def find_start(ids, before, cookies):
+    """Binary search in a newest-first list for the first video uploaded on/before `before`.
+    About log2(N) probes (12 for 3000 videos) instead of probing every video."""
+    def date_at(i):
+        for j in range(i, min(i + 4, len(ids))):      # skip unavailable videos
+            info = probe(ids[j], cookies)
+            if info and info.get("upload_date"):
+                return info["upload_date"]
+        return None
+
+    lo, hi = 0, len(ids)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        d = date_at(mid)
+        if d is None or d > before:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+def download_subs(info, lang, out_dir, cookies, sub_format):
     opts = {
         "quiet": True, "no_warnings": True,
         "skip_download": True,          # subtitles only, no video
         "writesubtitles": True,         # original subtitles
         "writeautomaticsub": False,     # never auto-generated
         "subtitleslangs": [lang],
-        "subtitlesformat": "vtt/srt/best",
         "outtmpl": str(out_dir / "subs" / "%(channel_id)s" / "%(upload_date)s_%(id)s.%(ext)s"),
         "ignoreerrors": True,
     }
+    if sub_format == "srt":
+        # YouTube serves vtt/json3; ffmpeg converts to .srt and the .vtt is removed
+        opts["subtitlesformat"] = "srt/vtt/best"
+        opts["postprocessors"] = [{"key": "FFmpegSubtitlesConvertor", "format": "srt",
+                                   "when": "before_dl"}]
+    elif sub_format == "json3":
+        # YouTube's native JSON: per-caption start time and duration in ms, no ffmpeg needed
+        opts["subtitlesformat"] = "json3/vtt/best"
+    else:
+        opts["subtitlesformat"] = "vtt/best"
     if cookies:
         opts["cookiefile"] = cookies
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.process_ie_result(info, download=True)
     folder = out_dir / "subs" / str(info.get("channel_id"))
     found = sorted(folder.glob(f"{info.get('upload_date')}_{info['id']}.{lang}.*"))
-    return found[0] if found else None
+    preferred = [p for p in found if p.suffix == "." + sub_format]
+    return (preferred or found or [None])[0]
 
 
 def load_manifest(path):
@@ -119,6 +152,8 @@ def keep_video(info, args):
         return False, "too long"
     if info.get("is_live"):
         return False, "live now"
+    if args.exclude_title and re.search(args.exclude_title, info.get("title") or "", re.I):
+        return False, "raw clip (title filter)"
     date = info.get("upload_date") or ""
     if args.after and date < args.after:
         return False, "before date range"
@@ -161,7 +196,16 @@ def run(args, channels):
             if total_s >= target_s:
                 break
             print(f"\n== {ch}")
-            ids = list_video_ids(ch, args.per_channel, args.cookies)
+            date_sorted = "/search" not in ch and "list=" not in ch   # channel tabs list newest first
+            if args.before and date_sorted:
+                # newest videos are all after --before: list deeper, then jump to the first older one
+                ids = list_video_ids(ch, args.scan_limit, args.cookies)
+                start = find_start(ids, args.before, args.cookies)
+                print(f"  listed {len(ids)} videos; first one on/before {args.before} is #{start}")
+                ids = ids[start:start + args.per_channel]
+            else:
+                ids = list_video_ids(ch, args.per_channel if not args.before else args.scan_limit,
+                                     args.cookies)
             got = 0
             for vid in ids:
                 if total_s >= target_s:
@@ -169,6 +213,10 @@ def run(args, channels):
                 if vid in done:
                     continue
                 info = probe(vid, args.cookies)
+                if (args.after and date_sorted and info and info.get("upload_date")
+                        and info["upload_date"] < args.after):
+                    print(f"  reached {info['upload_date']} (< {args.after}); next channel")
+                    break
                 ok, why = keep_video(info, args)
                 if not ok:
                     print(f"  skip {vid}: {why}")
@@ -177,7 +225,7 @@ def run(args, channels):
                 if not lang:
                     print(f"  skip {vid}: no original English subtitles")
                     continue
-                sub_file = download_subs(info, lang, out_dir, args.cookies)
+                sub_file = download_subs(info, lang, out_dir, args.cookies, args.sub_format)
                 if not sub_file:
                     print(f"  fail {vid}: subtitle file not written")
                     continue
@@ -210,6 +258,8 @@ def main():
     p.add_argument("--survey", action="store_true", help="only count videos with original subtitles")
     p.add_argument("--per-channel", type=int, default=200, help="newest N videos to check per channel")
     p.add_argument("--target-hours", type=float, default=400)
+    p.add_argument("--scan-limit", type=int, default=3000,
+                   help="with --before: how many newest videos to list to reach older dates")
     p.add_argument("--langs", nargs="+", default=["en"], help="language prefixes, e.g. en matches en-US, en-IN")
     p.add_argument("--min-seconds", type=int, default=120, help="skip Shorts and clips under this")
     p.add_argument("--max-seconds", type=int, default=3 * 3600)
@@ -217,6 +267,12 @@ def main():
     p.add_argument("--before", help="keep uploads on/before YYYYMMDD")
     p.add_argument("--sleep", type=float, default=1.5, help="seconds between videos (avoid throttling)")
     p.add_argument("--cookies", help="cookies.txt if YouTube asks to sign in")
+    p.add_argument("--exclude-title",
+                   default=r"\b(watch|live|hearing|testif\w*|remarks|press conference|"
+                           r"full speech|q\s*&\s*a|briefing|livestream|statement)\b",
+                   help="regex; skip videos whose title matches (raw footage, not news). '' to disable")
+    p.add_argument("--sub-format", choices=["srt", "json3", "vtt"], default="srt",
+                   help="srt needs ffmpeg on PATH; json3 is YouTube's native JSON")
     args = p.parse_args()
 
     channels = read_channels(args.channels)
