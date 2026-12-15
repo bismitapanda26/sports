@@ -20,6 +20,8 @@ What it does:
     3. Rebuilds sentences from punctuation, protecting abbreviations (Mr., U.S., a.m.).
     4. Removes stutters: "you you", "the the", "I think I think".
     5. Drops promo sentences (subscribe, sponsored by...) and fragments under 3 words.
+    5b. Sound tags ([Music], (applause), (sirens)...) leave the text but are kept as timed
+        'events' per stream and window - a hint for story changes and ad breaks, never model input.
     6. Keeps a timestamp per sentence (seconds from stream start) and the source video (seg).
     7. Groups sentences into fixed windows (default 120 s) by start time.
     8. --join-day: concatenates a channel's videos from the same day, oldest first, with time
@@ -71,7 +73,8 @@ TAGS = [
     (re.compile(r"\{\\[^}]*\}"), " "),                               # {\an8} positioning
     (re.compile(r"\[[^\]]*\]"), " "),                                # [Music], [Applause]
     (re.compile(r"\((?:[^)]*\b(?:music|applause|laughter|inaudible|crosstalk|"
-                r"cheering|chuckles|sighs|indistinct)\b[^)]*)\)", re.I), " "),
+                r"cheering|chuckles|sighs|indistinct|gunfire|gunshots?|explosions?|sirens?|crowd|"
+                r"chanting|bell|thunder|cheers|booing|speaking foreign language)\b[^)]*)\)", re.I), " "),
     (re.compile(r"[♪♫]+"), " "),
     (re.compile(r"&nbsp;|&amp;"), " "),
 ]
@@ -213,6 +216,25 @@ def raw_clip_reason(row, sents, first_cue):
     return ""
 
 
+# ---------------------------------------------------------------- sound tags (kept as metadata)
+SOUND_TAG = re.compile(r"\[([^\]]{2,40})\]|\(([^)]*\b(?:music|applause|laughter|cheering|gunfire|"
+                       r"explosion|sirens?|crowd|chanting|bell|thunder)\b[^)]*)\)|([\u266a\u266b]+)", re.I)
+
+
+def sound_events(cues):
+    """[Music], (applause), music notes... -> [{t, tag}]. Removed from the text, kept as events:
+    a long [Music] run usually marks a story change or an ad break (useful for merge.py)."""
+    ev = []
+    for start, end, text in cues:
+        for m in SOUND_TAG.finditer(text):
+            tag = (m.group(1) or m.group(2) or "music").strip().lower()
+            if not ev or ev[-1]["tag"] != tag or start - ev[-1]["end"] > 5:
+                ev.append({"t": round(start, 2), "end": round(end, 2), "tag": tag})
+            else:
+                ev[-1]["end"] = round(end, 2)          # merge repeated tags into one event
+    return ev
+
+
 # ---------------------------------------------------------------- windows
 def make_windows(stream, window_s):
     buckets = defaultdict(list)
@@ -231,6 +253,7 @@ def make_windows(stream, window_s):
             "end": (idx + 1) * window_s,
             "n_words": sum(len(s["text"].split()) for s in ss),
             "sentences": ss,
+            "events": [e for e in stream.get("events", []) if idx * window_s <= e["t"] < (idx + 1) * window_s],
         })
     return out
 
@@ -288,7 +311,9 @@ def main():
         length = max(float(r.get("duration_s") or 0), cues[-1][1])
         for s in sents:
             s["seg"] = r["video_id"]
-        videos.append({"meta": r, "length": length, "sentences": sents})
+        events = sound_events(cues)
+        stats["sound_events"] += len(events)
+        videos.append({"meta": r, "length": length, "sentences": sents, "events": events})
         stats["videos"] += 1
         stats["sentences"] += len(sents)
 
@@ -300,20 +325,23 @@ def main():
             m = v["meta"]
             groups[(m["channel_id"], m["upload_date"])].append(v)
         for (ch_id, date), vs in sorted(groups.items()):
-            offset, sents = 0.0, []
+            offset, sents, events = 0.0, [], []
             for v in vs:
                 for s in v["sentences"]:
                     sents.append({**s, "t": round(s["t"] + offset, 2), "end": round(s["end"] + offset, 2)})
+                for e in v["events"]:
+                    events.append({**e, "t": round(e["t"] + offset, 2), "end": round(e["end"] + offset, 2),
+                                   "seg": v["meta"]["video_id"]})
                 offset += v["length"]
             streams.append({"stream_id": f"{ch_id}_{date}", "channel": vs[0]["meta"]["channel"],
                             "date": date, "videos": [v["meta"]["video_id"] for v in vs],
-                            "duration_s": round(offset, 1), "sentences": sents})
+                            "duration_s": round(offset, 1), "sentences": sents, "events": events})
     else:
         for v in videos:
             m = v["meta"]
             streams.append({"stream_id": m["video_id"], "channel": m["channel"], "date": m["upload_date"],
                             "videos": [m["video_id"]], "duration_s": round(v["length"], 1),
-                            "sentences": v["sentences"]})
+                            "sentences": v["sentences"], "events": v["events"]})
 
     n_win, words = 0, []
     with (out_dir / "sentences.jsonl").open("w", encoding="utf-8") as fs, \
@@ -332,6 +360,7 @@ def main():
         f"Cues read: {stats['cues']}  -> sentences kept: {stats['sentences']}",
         f"Removed: {stats['stutter_words']} stutter words, {stats['promo_sentences']} promo sentences, "
         f"{stats['short_fragments']} short fragments",
+        f"Sound tags removed from text, kept as events: {stats['sound_events']}",
         f"Raw clips dropped (hearings, speeches, Q&A): {stats['raw_clips_dropped']}  "
         f"(list in dropped_clips.tsv; --keep-raw-clips to keep them)",
         f"Streams: {len(streams)} ({'channel-day broadcasts' if args.join_day else 'one per video'})",
