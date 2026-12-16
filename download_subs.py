@@ -13,9 +13,10 @@ Step 1 - survey channels (no download), see which have original subtitles:
 Step 2 - download:
     python download_subs.py --channels channels.txt --out data/raw --per-channel 400 --target-hours 400
 
-Step 3 - separate evaluation set (different days than training):
+Step 3 - separate evaluation set (different days than training), never overlapping:
     python download_subs.py --channels channels.txt --out data/eval --after 20261201 --target-hours 15
-    python download_subs.py --channels channels.txt --out data/raw  --before 20261130 --target-hours 400
+    python download_subs.py --channels channels.txt --out data/raw  --before 20261130 --target-hours 400 \
+                            --skip-manifest data/eval/manifest.csv
 
 Output:
     <out>/subs/<channel_id>/<YYYYMMDD>_<video_id>.<lang>.vtt
@@ -25,6 +26,7 @@ import argparse
 import csv
 import re
 import sys
+import random
 import time
 from pathlib import Path
 
@@ -71,12 +73,45 @@ def original_en_lang(info, langs):
     return None
 
 
+class BotCheck(Exception):
+    pass
+
+
+BACKOFF = [60, 180, 600, 1200]      # seconds to wait after successive bot checks
+
+
 def probe(video_id, cookies):
-    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "ignoreerrors": True}
+    """Video info, or None if the video is unavailable. When YouTube asks
+    'Sign in to confirm you're not a bot', wait and retry instead of skipping the video."""
+    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noprogress": True,
+            "logger": _SilentLogger()}
     if cookies:
         opts["cookiefile"] = cookies
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        return ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+    for attempt, wait in enumerate([0] + BACKOFF):
+        if wait:
+            print(f"  YouTube bot check - pausing {wait // 60} min, then retrying {video_id} "
+                  f"(attempt {attempt + 1}/{len(BACKOFF) + 1})")
+            time.sleep(wait)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+        except yt_dlp.utils.DownloadError as e:
+            msg = str(e)
+            if "not a bot" in msg or "Sign in to confirm" in msg or "HTTP Error 429" in msg:
+                continue
+            return None                                 # private, removed, members-only...
+    raise BotCheck("YouTube is still blocking after all retries")
+
+
+class _SilentLogger:
+    def debug(self, msg): pass
+    def info(self, msg): pass
+    def warning(self, msg): pass
+    def error(self, msg): pass
+
+
+def polite_sleep(base):
+    time.sleep(base + random.uniform(0, base))          # jitter looks less like a bot
 
 
 def find_start(ids, before, cookies):
@@ -152,6 +187,8 @@ def keep_video(info, args):
         return False, "too long"
     if info.get("is_live"):
         return False, "live now"
+    if args.include_title and not re.search(args.include_title, info.get("title") or "", re.I):
+        return False, "title not matching --include-title"
     if args.exclude_title and re.search(args.exclude_title, info.get("title") or "", re.I):
         return False, "raw clip (title filter)"
     date = info.get("upload_date") or ""
@@ -175,7 +212,7 @@ def survey(args, channels):
                 orig += 1
             elif info.get("automatic_captions"):
                 auto += 1
-            time.sleep(args.sleep)
+            polite_sleep(args.sleep)
         print(f"{ch[:60]:60s} {len(ids):7d} {orig:11d} {auto:9d}")
 
 
@@ -184,6 +221,11 @@ def run(args, channels):
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest = out_dir / "manifest.csv"
     done, total_s = load_manifest(manifest)
+    other = set()
+    for m in args.skip_manifest or []:                 # e.g. never put an eval video into train
+        ids, _ = load_manifest(Path(m))
+        other |= ids
+        print(f"Skipping {len(ids)} videos already in {m}")
     target_s = args.target_hours * 3600
     new_file = not manifest.exists()
 
@@ -211,6 +253,9 @@ def run(args, channels):
                 if total_s >= target_s:
                     break
                 if vid in done:
+                    continue
+                if vid in other:
+                    print(f"  skip {vid}: already in another set (--skip-manifest)")
                     continue
                 info = probe(vid, args.cookies)
                 if (args.after and date_sorted and info and info.get("upload_date")
@@ -245,7 +290,7 @@ def run(args, channels):
                 total_s += info.get("duration") or 0
                 print(f"  ok   {vid} [{lang}] {info.get('upload_date')} "
                       f"total {total_s / 3600:.1f} h")
-                time.sleep(args.sleep)
+                polite_sleep(args.sleep)
             print(f"  {got} videos from this channel")
 
     print(f"\nDone: {len(done)} videos, {total_s / 3600:.1f} hours -> {manifest}")
@@ -265,8 +310,12 @@ def main():
     p.add_argument("--max-seconds", type=int, default=3 * 3600)
     p.add_argument("--after", help="keep uploads on/after YYYYMMDD")
     p.add_argument("--before", help="keep uploads on/before YYYYMMDD")
-    p.add_argument("--sleep", type=float, default=1.5, help="seconds between videos (avoid throttling)")
+    p.add_argument("--sleep", type=float, default=4, help="base seconds between videos, plus random jitter (avoid bot checks)")
     p.add_argument("--cookies", help="cookies.txt if YouTube asks to sign in")
+    p.add_argument("--skip-manifest", nargs="+",
+                   help="manifest.csv of other sets (e.g. data/eval/manifest.csv); their videos are skipped")
+    p.add_argument("--include-title",
+                   help="regex; keep ONLY videos whose title matches, e.g. \"full episode\"")
     p.add_argument("--exclude-title",
                    default=r"\b(watch|live|hearing|testif\w*|remarks|press conference|"
                            r"full speech|q\s*&\s*a|briefing|livestream|statement)\b",
@@ -281,7 +330,11 @@ def main():
     if args.survey:
         survey(args, channels)
     else:
-        run(args, channels)
+        try:
+            run(args, channels)
+        except BotCheck:
+            sys.exit("\nStopped: YouTube keeps asking for a bot check. Everything downloaded so far is "
+                     "saved in manifest.csv. Run the same command again in a few hours - it resumes.")
 
 
 if __name__ == "__main__":
